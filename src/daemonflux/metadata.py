@@ -49,13 +49,13 @@ def validate_covariance(covariance, size):
     return cov.copy()
 
 
-def validate_extra_error(calibration, covariance, is_extra):
-    """Check the extra flux error of a calibration and return its knob covariance.
+def validate_extra_error(calibration, covariance, is_extra, shape):
+    """Check the extra flux error of a calibration and return its ``extra_shifts``.
 
     Response files with parameters of the group ``extra`` need a calibration that
-    lists them after the other parameters, with value 0, unit variance and no
-    correlations, and that has the entry ``extra_covariance``: the covariance to
-    add to the other parameters so that their chi2 accounts for the extra error.
+    lists them with value 0, unit variance and no correlations, and that has the
+    entry ``extra_shifts``: the shift of the other (main) parameters that changes
+    the flux most like 1 sigma of each extra parameter.
 
     Parameters
     ----------
@@ -65,21 +65,26 @@ def validate_extra_error(calibration, covariance, is_extra):
         Covariance of all parameters, shape (n_params, n_params).
     is_extra : np.ndarray of bool
         Marks the extra parameters, shape (n_params,).
+    shape : tuple of int
+        Number of main and of extra parameters in the response files.
 
     Returns
     -------
     np.ndarray
-        Shape (n, n) with n the number of parameters that are not extra.
+        ``extra_shifts``, of the given shape, in the units of the main parameters.
     """
-    extra_covariance = calibration.get("extra_covariance")
-    if extra_covariance is None:
+    shifts = calibration.get("extra_shifts")
+    if shifts is None:
         raise ValueError(
             "These response files have an extra flux error, but the calibration has "
-            "no extra_covariance: chi2 would ignore that error"
+            "no extra_shifts: chi2 would ignore that error"
         )
+    shifts = np.asarray(shifts, dtype=float)
+    if shifts.shape != shape or not np.all(np.isfinite(shifts)):
+        raise ValueError(f"extra_shifts must be finite and have the shape {shape}")
     if not np.allclose(covariance[is_extra], np.eye(len(is_extra))[is_extra]):
         raise ValueError("Extra parameters must be independent and have unit variance")
-    return validate_covariance(extra_covariance, int(np.sum(~is_extra)))
+    return shifts
 
 
 def validate_calibration_parameters(calibration, names, required=False):

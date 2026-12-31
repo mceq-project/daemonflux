@@ -64,7 +64,7 @@ FORMAT_VERSION = 2
 BUNDLE_FORMAT = "daemonflux-bundle"
 INTERPOLATIONS = ("linear", "cubic")
 # "extra" parameters carry flux error that the other parameters leave out. They are
-# independent, have unit variance and are not exposed as parameters of the model.
+# independent, have unit variance and are parameters of the model only in the full scheme.
 GROUPS = ("hadronic", "primary", "extra")
 UNDERGROUND_GROUPS = ("underground",)
 UNITS = ("fractional", "sigma")

@@ -423,18 +423,6 @@ class _SkyEntry(_ResponseEntry):
             names, energy, zenith_deg, quantity, azimuth_deg, binned
         )
 
-    def extra_gradient(
-        self, energy, zenith_deg, quantity, azimuth_deg=None, binned=False
-    ):
-        """Change of ``quantity`` for 1 sigma of each parameter of the extra error.
-
-        Shape (n_extra, n_E, *directions). See ``Flux.chi2`` for the extra error.
-        """
-        names = self._params.extra_names
-        return self._gradient_rows(
-            names, energy, zenith_deg, quantity, azimuth_deg, binned
-        )
-
     def _gradient_rows(self, names, energy, zenith_deg, quantity, azimuth_deg, binned):
         """Rows ``names`` of the gradient over all file parameters."""
         self._check_input(energy, quantity)
@@ -466,6 +454,8 @@ class _SkyEntry(_ResponseEntry):
             g = self.gradient(energy, zenith_deg, quantity, azimuth_deg, binned)
             variance = np.einsum("p...,pq,q...->...", g, self._params.error_cov, g)
         if self._params.extra_names:
-            extra = self.extra_gradient(energy, zenith_deg, quantity, azimuth_deg, binned)
+            extra = self._gradient_rows(
+                self._params.extra_names, energy, zenith_deg, quantity, azimuth_deg, binned
+            )
             variance = variance + np.sum(extra**2, axis=0)
         return np.sqrt(variance).squeeze()

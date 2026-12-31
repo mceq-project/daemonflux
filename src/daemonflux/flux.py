@@ -60,7 +60,12 @@ class Parameters:
         Covariance without the extra flux error, for libraries that have one. The
         flux error adds that part exactly. Default: ``cov``.
     extra_names : list of str, optional
-        Parameters of the response files that carry the extra flux error.
+        Hidden parameters of the response files that carry the extra flux error.
+    schemes : dict, optional
+        For libraries with an extra flux error, what is needed to translate between
+        the reduced and the full scheme: ``names``, ``extra_names``, ``cov`` (of
+        ``names``, without the extra error) and ``shifts`` (see ``extra_shifts`` in
+        ``validate_extra_error``).
     """
 
     def __init__(
@@ -71,6 +76,7 @@ class Parameters:
         groups=None,
         error_cov=None,
         extra_names=(),
+        schemes=None,
     ):
         self.known_parameters = known_parameters
         self.groups = (
@@ -84,6 +90,7 @@ class Parameters:
         self.cov = cov
         self._error_cov = error_cov
         self.extra_names = list(extra_names)
+        self.schemes = schemes
 
     @property
     def error_cov(self) -> np.ndarray:
@@ -187,6 +194,7 @@ class Flux:
         keep_old_revisions=False,
         debug=1,
         bundle=None,
+        scheme="reduced",
     ) -> None:
         """
         Initialize the Flux instance.
@@ -216,7 +224,16 @@ class Flux:
         bundle : str, optional
             Path to a bundle manifest listing response files and a calibration
             with their sha256. Every file is verified before it is used.
+        scheme : str, optional
+            For libraries with an extra flux error. "reduced" (default) has only the
+            main parameters, and their ``chi2`` includes the extra error
+            approximately. "full" also has the parameters of the extra error, so
+            ``chi2`` is exact. Fits of the flux itself need "full". Translate
+            shifts with ``to_full_scheme`` and ``to_reduced_scheme``.
         """
+        if scheme not in ("reduced", "full"):
+            raise ValueError(f"scheme must be 'reduced' or 'full', not {scheme!r}")
+        self.scheme = scheme
         self.exclude = exclude
         self._debug = debug
         self._uncorrelated_hadr_errors = uncorrelated_hadr_errors
@@ -415,6 +432,8 @@ class Flux:
 
         if cal_file is None:
             print("No calibration used.")
+            if self.scheme == "full":
+                raise ValueError("The full scheme needs a calibration")
             if groups is not None and "extra" in groups.values():
                 if cov is not None:
                     raise ValueError("An extra flux error needs a calibration")
@@ -513,7 +532,9 @@ class Flux:
                 known_parameters, np.asarray(param_values), cov, groups=groups
             )
             if groups is not None and "extra" in groups.values():
-                params = self._split_extra_error(params, calibration_d, known_pars)
+                params = self._apply_scheme(params, calibration_d, known_pars)
+            elif self.scheme == "full":
+                raise ValueError("This library has no full scheme: it has no extra flux error")
 
         if self._uncorrelated_hadr_errors:
             if params.cov is None:
@@ -536,52 +557,64 @@ class Flux:
                 else np.diag(params.cov)[indices]
             )
             params.cov[np.ix_(indices, indices)] = np.diag(diagonal)
+            params.schemes = None  # the translation needs the fitted correlations
             if params.extra_names:
                 error_cov = params.error_cov
                 error_cov[np.ix_(indices, indices)] = np.diag(np.diag(error_cov)[indices])
         return params
 
-    @staticmethod
-    def _split_extra_error(params, calibration, known_pars):
-        """Hide the extra parameters and add their effect to the covariance.
+    def _apply_scheme(self, params, calibration, known_pars):
+        """Treat the extra parameters as ``self.scheme`` says.
 
         Parameters
         ----------
         params : Parameters
             All parameters of the response files that are not excluded.
         calibration : dict
-            Content of the calibration file, with ``extra_covariance``.
+            Content of the calibration file, with ``extra_shifts``.
         known_pars : list of str
-            Parameters of the response files, the order of ``extra_covariance``.
+            Parameters of the response files, the order of ``extra_shifts``.
 
         Returns
         -------
         Parameters
-            The parameters that are not extra. ``cov`` includes the extra error.
+            "reduced": without the extra parameters, ``cov`` includes their error.
+            "full": all parameters.
         """
         names = np.array(params.known_parameters)
         is_extra = np.array([params.groups[n] == "extra" for n in names])
-        extra_cov = calibration.get("extra_covariance")
-        if extra_cov is not None:
-            # Rows of the parameters that are not in ``exclude``
-            order = [n for n in known_pars if params.groups[n] != "extra"]
-            keep = [order.index(n) for n in names[~is_extra]]
-            if np.shape(extra_cov) != (len(order),) * 2:
-                raise ValueError("extra_covariance has an invalid shape")
-            extra_cov = np.asarray(extra_cov, dtype=float)[np.ix_(keep, keep)]
-        extra_cov = validate_extra_error(
-            dict(calibration, extra_covariance=extra_cov), params.cov, is_extra
+        rows = [n for n in known_pars if params.groups[n] != "extra"]
+        columns = [n for n in known_pars if params.groups[n] == "extra"]
+        shifts = validate_extra_error(
+            calibration, params.cov, is_extra, (len(rows), len(columns))
         )
         if np.any(params.values[is_extra] != 0):
             raise ValueError("Extra parameters must have the value 0")
-        error_cov = params.cov[np.ix_(~is_extra, ~is_extra)]
+        # Only the parameters that are not in ``exclude``
+        shifts = shifts[
+            np.ix_(
+                [rows.index(n) for n in names[~is_extra]],
+                [columns.index(n) for n in names[is_extra]],
+            )
+        ]
+        cov = params.cov[np.ix_(~is_extra, ~is_extra)]
+        schemes = {
+            "names": names[~is_extra].tolist(),
+            "extra_names": names[is_extra].tolist(),
+            "cov": cov.copy(),
+            "shifts": shifts,
+        }
+        if self.scheme == "full":
+            params.schemes = schemes
+            return params
         return Parameters(
-            names[~is_extra].tolist(),
+            schemes["names"],
             params.values[~is_extra],
-            error_cov + extra_cov,
+            cov + shifts @ shifts.T,
             groups=params.groups,
-            error_cov=error_cov,
-            extra_names=names[is_extra].tolist(),
+            error_cov=cov,
+            extra_names=schemes["extra_names"],
+            schemes=schemes,
         )
 
     @property
@@ -880,7 +913,8 @@ class Flux:
         Some libraries have an extra flux error: the part of the error that their
         parameters do not carry. The covariance used here includes it, as well as
         a shift of the parameters can, so it needs no further step in a fit.
-        ``error`` includes it exactly.
+        ``error`` includes it exactly. A fit of the flux itself should use
+        ``Flux(..., scheme="full")``, where the chi2 is exact too.
 
         Parameters
         ----------
@@ -893,6 +927,43 @@ class Flux:
             Chi-square value associated with params
         """
         return self._get_flux_instance(exp).chi2(params)
+
+    def to_full_scheme(self, params, exp=""):
+        """
+        Translate parameter shifts of the reduced scheme to the full scheme.
+
+        Many shifts of the full scheme belong to the same reduced one. This is the
+        most probable of them. It has the same chi2, and nearly the same flux.
+
+        Parameters
+        ----------
+        params : dict
+            Shifts in units of the errors of the reduced scheme.
+
+        Returns
+        -------
+        dict
+            All parameters of the full scheme, in units of their errors there.
+        """
+        return self._get_flux_instance(exp).to_full_scheme(params)
+
+    def to_reduced_scheme(self, params, exp=""):
+        """
+        Translate parameter shifts of the full scheme to the reduced scheme.
+
+        Approximate: flux changes that the reduced scheme cannot make are lost.
+
+        Parameters
+        ----------
+        params : dict
+            Shifts in units of the errors of the full scheme.
+
+        Returns
+        -------
+        dict
+            All parameters of the reduced scheme, in units of their errors there.
+        """
+        return self._get_flux_instance(exp).to_reduced_scheme(params)
 
     def __getitem__(self, exp_label):
         if exp_label not in self.supported_fluxes:
@@ -1393,12 +1464,6 @@ class _FluxEntry(Flux):
         return None if self._params.cov is None else self._params.cov.copy()
 
     @property
-    def covariance_without_extra(self) -> np.ndarray:
-        """Covariance of the parameters without the extra flux error. With
-        ``extra_gradient`` it gives the exact covariance of the flux."""
-        return None if self._params.cov is None else self._params.error_cov.copy()
-
-    @property
     def parameter_names(self) -> List[str]:
         """Names of the parameters that carry uncertainty, in covariance order."""
         return list(self._params.known_parameters)
@@ -1419,6 +1484,42 @@ class _FluxEntry(Flux):
         """
         with self._temporary_parameters(params):
             return self._params.chi2
+
+    def _scheme_vector(self, params, names):
+        """Shifts of the dict ``params`` as a vector in the order ``names``."""
+        unknown = [name for name in params if name not in names]
+        if unknown:
+            raise KeyError(f"Not in this parameter scheme: {unknown}")
+        return np.array([params.get(name, 0.0) for name in names], dtype=float)
+
+    def _schemes(self):
+        """Data to translate between the schemes, see ``Parameters``."""
+        if self._params.schemes is None:
+            raise ValueError("This library has only one parameter scheme")
+        return self._params.schemes
+
+    def to_full_scheme(self, params):
+        """Shifts of the reduced scheme in the full one, see ``Flux.to_full_scheme``."""
+        data = self._schemes()
+        cov, shifts = data["cov"], data["shifts"]
+        reduced_cov = cov + shifts @ shifts.T
+        values = self._scheme_vector(params, data["names"]) * np.sqrt(np.diag(reduced_cov))
+        # Most probable (main, extra) with main + shifts @ extra = values
+        weights = np.linalg.solve(reduced_cov, values)
+        main = cov @ weights / np.sqrt(np.diag(cov))
+        extra = shifts.T @ weights
+        names = data["names"] + data["extra_names"]
+        return dict(zip(names, np.concatenate([main, extra]).tolist()))
+
+    def to_reduced_scheme(self, params):
+        """Shifts of the full scheme in the reduced one, see ``Flux.to_reduced_scheme``."""
+        data = self._schemes()
+        cov, shifts = data["cov"], data["shifts"]
+        vector = self._scheme_vector(params, data["names"] + data["extra_names"])
+        n_main = len(data["names"])
+        values = vector[:n_main] * np.sqrt(np.diag(cov)) + shifts @ vector[n_main:]
+        values = values / np.sqrt(np.diag(cov + shifts @ shifts.T))
+        return dict(zip(data["names"], values.tolist()))
 
 
 class _ResponseEntry(_FluxEntry):
@@ -1535,14 +1636,3 @@ class _ResponseEntry(_FluxEntry):
         self._check_input(energy, quantity)
         _, grad = self._evaluate(energy, angle, quantity, gradient=True)
         return grad[[self._index[p] for p in self._params.known_parameters]]
-
-    def extra_gradient(self, energy, zenith_deg, quantity):
-        """Change of ``quantity`` for 1 sigma of each parameter of the extra error.
-
-        Shape (n_extra, n_E). ``zenith_deg`` must be a tabulated angle. See
-        ``Flux.chi2`` for the extra error.
-        """
-        angle = zenith_deg if isinstance(zenith_deg, str) else format_angle(zenith_deg)
-        self._check_input(energy, quantity)
-        _, grad = self._evaluate(energy, angle, quantity, gradient=True)
-        return grad[[self._index[p] for p in self._params.extra_names]]

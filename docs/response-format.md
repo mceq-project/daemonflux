@@ -215,21 +215,33 @@ A library can have fewer parameters than the fit it comes from. The flux error
 that they leave out is then stored as further parameters of the group `extra`
 (additive, linear, in sigma), listed like any other parameter with their
 jacobian rows. They are independent of each other and of the other parameters.
-They are not parameters of the model for the user: they are missing from
+
+`Flux(..., scheme="reduced")`, the default, hides them: they are missing from
 `parameter_names`, `gradient` and `covariance`, and cannot be shifted.
 
 - `error` includes them exactly: σ² = gᵀ C g + Σ x², with x the change of the
   flux for 1σ of each extra parameter.
-- `chi2` and `covariance` use C + D instead of C. D is the entry
-  `extra_covariance` of the calibration, a covariance of the other parameters
-  that stands for the extra error. A fit that floats the parameters and adds
-  `chi2` therefore needs no further step. This is approximate, since a shift of
-  the parameters cannot reproduce every extra variation of the flux.
-- For the exact covariance of flux values, use `gradient` with
-  `covariance_without_extra`, plus xᵀ x with x from `extra_gradient`.
+- `chi2` and `covariance` use C + A Aᵀ instead of C. A is the entry
+  `extra_shifts` of the calibration, shape (main parameters, extra parameters):
+  the shift of the main parameters that changes the flux most like 1σ of each
+  extra parameter. A fit that floats the parameters and adds `chi2` therefore
+  needs no further step. This is approximate, since a shift of the main
+  parameters cannot reproduce every extra variation of the flux. With many
+  events, a fit of the flux itself reports errors that are too small.
+
+`Flux(..., scheme="full")` makes the extra parameters normal parameters. `error`
+is the same, `chi2` and `covariance` are exact. A shift of 1 is one sigma in both
+schemes, but the sigma of a main parameter is smaller in the full scheme, because
+it does not carry the extra error there. Two functions translate shifts:
+
+- `to_reduced_scheme`: t = θ + A x, for main shifts θ and extra shifts x. Flux
+  changes that the main parameters cannot make are lost.
+- `to_full_scheme`: the most probable θ and x with θ + A x = t, which are
+  θ = C w and x = Aᵀ w with w = (C + A Aᵀ)⁻¹ t. The chi2 is the same in both
+  schemes.
 
 The calibration lists the extra parameters with value 0, unit variance and no
-correlations. Loading fails if it has no `extra_covariance`, so the extra error
+correlations. Loading fails if it has no `extra_shifts`, so the extra error
 cannot be lost by accident.
 
 ## Calibrations and bundles
