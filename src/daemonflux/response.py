@@ -63,7 +63,9 @@ FORMAT = "daemonflux-response"
 FORMAT_VERSION = 2
 BUNDLE_FORMAT = "daemonflux-bundle"
 INTERPOLATIONS = ("linear", "cubic")
-GROUPS = ("hadronic", "primary")
+# "extra" parameters carry flux error that the other parameters leave out. They are
+# independent, have unit variance and are parameters of the model only in the full scheme.
+GROUPS = ("hadronic", "primary", "extra")
 UNDERGROUND_GROUPS = ("underground",)
 UNITS = ("fractional", "sigma")
 COMBINATIONS = ("additive", "factor")
@@ -112,6 +114,12 @@ def normalize_parameters(parameters, groups=GROUPS):
             raise ValueError(f"{q['name']}: combination must be one of {COMBINATIONS}")
         if q["transform"] not in TRANSFORMS:
             raise ValueError(f"{q['name']}: transform must be one of {TRANSFORMS}")
+        if q["group"] == "extra" and (
+            q["units"] != "sigma"
+            or q["combination"] != "additive"
+            or q["transform"] != "linear"
+        ):
+            raise ValueError(f"{q['name']}: extra parameters are additive, linear, in sigma")
         if q["transform"] == "log" and q["units"] != "fractional":
             raise ValueError(f"{q['name']}: a log transform needs fractional units")
         out.append(q)

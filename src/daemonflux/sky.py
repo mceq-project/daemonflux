@@ -418,11 +418,18 @@ class _SkyEntry(_ResponseEntry):
 
         Shape (n_params, n_E, *directions); scalar directions are dropped.
         """
+        names = self._params.known_parameters
+        return self._gradient_rows(
+            names, energy, zenith_deg, quantity, azimuth_deg, binned
+        )
+
+    def _gradient_rows(self, names, energy, zenith_deg, quantity, azimuth_deg, binned):
+        """Rows ``names`` of the gradient over all file parameters."""
         self._check_input(energy, quantity)
         _, grad, shape = self._evaluate_directions(
             energy, zenith_deg, azimuth_deg, quantity, True, binned
         )
-        rows = [self._index[p] for p in self._params.known_parameters]
+        rows = [self._index[p] for p in names]
         return grad[rows].reshape((len(rows), -1) + shape)
 
     def error(
@@ -445,5 +452,10 @@ class _SkyEntry(_ResponseEntry):
             )
         with self._temporary_exclude_parameters("GSF" if only_hadronic else None):
             g = self.gradient(energy, zenith_deg, quantity, azimuth_deg, binned)
-            error = np.sqrt(np.einsum("p...,pq,q...->...", g, self._params.cov, g))
-        return error.squeeze()
+            variance = np.einsum("p...,pq,q...->...", g, self._params.error_cov, g)
+        if self._params.extra_names:
+            extra = self._gradient_rows(
+                self._params.extra_names, energy, zenith_deg, quantity, azimuth_deg, binned
+            )
+            variance = variance + np.sum(extra**2, axis=0)
+        return np.sqrt(variance).squeeze()

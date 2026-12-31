@@ -472,3 +472,147 @@ def test_helicity_and_underground_derived(tmp_path):
     )
     with pytest.raises(KeyError, match="quantity must be one of"):
         flux.underground("stopping-ug-superk", "numuflux")
+
+
+def _extra_library(tmp_path, extra_shifts="default", **kw):
+    """Library with two extra parameters, and its calibration."""
+    rng = np.random.default_rng(5)
+    extra = [
+        {"name": f"extra_{i}", "group": "extra", "units": "sigma"} for i in (1, 2)
+    ]
+    profiles = _profiles()
+    for species in profiles["site"].values():
+        for table in species.values():
+            table["jacobian"] = np.vstack(
+                [table["jacobian"], 0.05 * rng.normal(size=(2, len(table["x"])))]
+            )
+            if table.get("curvature") is not None:
+                table["curvature"] = np.vstack(
+                    [table["curvature"], np.zeros((2, len(table["x"])))]
+                )
+    params = PARAMS + extra
+    path = tmp_path / "extra.h5"
+    write_response_file(path, {"parameters": params}, profiles)
+    n = len(PARAMS)
+    root = 0.1 * rng.normal(size=(n, n))
+    cov = np.eye(n + 2)
+    cov[:n, :n] = root @ root.T + 0.01 * np.eye(n)
+    shifts = 0.05 * rng.normal(size=(n, 2))
+    names = [p["name"] for p in params]
+    calibration = {
+        "cov_params": names,
+        "cov_matrix": kw.get("cov", cov),
+        "params": {k: {"value": 0.0, "number": i} for i, k in enumerate(names)},
+    }
+    if isinstance(extra_shifts, str):
+        calibration["extra_shifts"] = shifts
+    elif extra_shifts is not None:
+        calibration["extra_shifts"] = extra_shifts
+    cal = tmp_path / "extra_cal.pkl"
+    with open(cal, "wb") as f:
+        pickle.dump(calibration, f)
+    return path, cal, cov[:n, :n], shifts
+
+
+def test_extra_error_in_error_and_chi2(tmp_path):
+    path, cal, cov, shifts = _extra_library(tmp_path)
+    add = shifts @ shifts.T
+    flux = Flux(spl_file=path, cal_file=cal)
+    entry = flux["site"]
+    names = [p["name"] for p in PARAMS]
+    assert entry.parameter_names == names
+    np.testing.assert_allclose(entry.covariance, cov + add)
+
+    shift = {names[0]: 1.0, names[1]: -0.5}
+    sigma = np.sqrt(np.diag(cov + add))
+    vector = np.zeros(len(names))
+    vector[:2] = sigma[:2] * [1.0, -0.5]
+    expected = vector @ np.linalg.inv(cov + add) @ vector
+    np.testing.assert_allclose(flux.chi2(shift, exp="site"), expected)
+
+    angle = entry.zenith_angles[0]
+    energy = np.array([3.0, 10.0])
+    full = Flux(spl_file=path, cal_file=cal, scheme="full")["site"]
+    for quantity in ("numu", "numuflux", "numuratio"):
+        assert entry.gradient(energy, angle, quantity).shape[0] == len(names)
+        both = full.gradient(energy, angle, quantity)
+        g, x = both[: len(names)], both[len(names) :]
+        assert x.shape[0] == 2
+        total = np.sqrt(np.einsum("pe,pq,qe->e", g, cov, g) + np.sum(x**2, axis=0))
+        np.testing.assert_allclose(entry.error(energy, angle, quantity), total)
+        np.testing.assert_allclose(full.error(energy, angle, quantity), total)
+    with pytest.raises(KeyError):
+        entry.flux(energy, angle, "numu", {"extra_1": 1.0})
+    # Excluding a parameter keeps the matching rows of both covariances
+    short = Flux(spl_file=path, cal_file=cal, exclude=[names[0]])["site"]
+    np.testing.assert_allclose(short.covariance, (cov + add)[1:, 1:])
+
+
+def test_extra_error_needs_its_covariance(tmp_path):
+    path, cal, _, _ = _extra_library(tmp_path, extra_shifts=None)
+    with pytest.raises(ValueError, match="extra_shifts"):
+        Flux(spl_file=path, cal_file=cal)
+    path, cal, _, _ = _extra_library(tmp_path, extra_shifts=np.eye(2))
+    with pytest.raises(ValueError, match="shape"):
+        Flux(spl_file=path, cal_file=cal)
+    wrong = np.eye(len(PARAMS) + 2)
+    wrong[-1, 0] = wrong[0, -1] = 0.1
+    path, cal, _, _ = _extra_library(tmp_path, cov=wrong)
+    with pytest.raises(ValueError, match="independent"):
+        Flux(spl_file=path, cal_file=cal)
+    # Without a calibration the extra parameters stay hidden
+    entry = Flux(spl_file=path, use_calibration=False)["site"]
+    assert entry.parameter_names == [p["name"] for p in PARAMS]
+    with pytest.raises(ValueError, match="needs a calibration"):
+        Flux(spl_file=path, use_calibration=False, scheme="full")
+
+
+def test_full_scheme_and_translation(tmp_path):
+    path, cal, cov, shifts = _extra_library(tmp_path)
+    names = [p["name"] for p in PARAMS]
+    reduced = Flux(spl_file=path, cal_file=cal)
+    full = Flux(spl_file=path, cal_file=cal, scheme="full")
+    assert full["site"].parameter_names == names + ["extra_1", "extra_2"]
+    n = len(names)
+    np.testing.assert_allclose(full["site"].covariance[:n, :n], cov)
+    np.testing.assert_allclose(full["site"].covariance[n:, n:], np.eye(2))
+    assert full.chi2({"extra_1": 2.0}, exp="site") == pytest.approx(4.0)
+
+    knobs = dict(zip(names, np.random.default_rng(3).normal(size=n)))
+    for flux in (reduced, full):  # both schemes offer the translation
+        translated = flux.to_full_scheme(knobs, exp="site")
+        assert list(translated) == names + ["extra_1", "extra_2"]
+        np.testing.assert_allclose(
+            full.chi2(translated, exp="site"), reduced.chi2(knobs, exp="site")
+        )
+        back = flux.to_reduced_scheme(translated, exp="site")
+        np.testing.assert_allclose([back[k] for k in names], list(knobs.values()))
+    # An extra parameter becomes its shift of the main parameters
+    sigma = np.sqrt(np.diag(cov + shifts @ shifts.T))
+    one = full.to_reduced_scheme({"extra_2": 1.0}, exp="site")
+    np.testing.assert_allclose([one[k] for k in names], shifts[:, 1] / sigma)
+    with pytest.raises(KeyError, match="extra_1"):
+        reduced.to_full_scheme({"extra_1": 1.0}, exp="site")
+    with pytest.raises(ValueError, match="scheme"):
+        Flux(spl_file=path, cal_file=cal, scheme="all")
+
+
+def test_full_scheme_needs_an_extra_error(tmp_path):
+    path = tmp_path / "plain.h5"
+    write_response_file(path, {"parameters": PARAMS}, _profiles())
+    names = [p["name"] for p in PARAMS]
+    cal = tmp_path / "plain_cal.pkl"
+    with open(cal, "wb") as f:
+        pickle.dump(
+            {
+                "cov_params": names,
+                "cov_matrix": np.eye(len(names)),
+                "params": {k: {"value": 0.0, "number": i} for i, k in enumerate(names)},
+            },
+            f,
+        )
+    with pytest.raises(ValueError, match="no full scheme"):
+        Flux(spl_file=path, cal_file=cal, scheme="full")
+    entry = Flux(spl_file=path, cal_file=cal)["site"]
+    with pytest.raises(ValueError, match="only one"):
+        entry.to_full_scheme({})

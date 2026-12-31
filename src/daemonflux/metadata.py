@@ -49,6 +49,44 @@ def validate_covariance(covariance, size):
     return cov.copy()
 
 
+def validate_extra_error(calibration, covariance, is_extra, shape):
+    """Check the extra flux error of a calibration and return its ``extra_shifts``.
+
+    Response files with parameters of the group ``extra`` need a calibration that
+    lists them with value 0, unit variance and no correlations, and that has the
+    entry ``extra_shifts``: the shift of the other (main) parameters that changes
+    the flux most like 1 sigma of each extra parameter.
+
+    Parameters
+    ----------
+    calibration : dict
+        Content of the calibration file.
+    covariance : np.ndarray
+        Covariance of all parameters, shape (n_params, n_params).
+    is_extra : np.ndarray of bool
+        Marks the extra parameters, shape (n_params,).
+    shape : tuple of int
+        Number of main and of extra parameters in the response files.
+
+    Returns
+    -------
+    np.ndarray
+        ``extra_shifts``, of the given shape, in the units of the main parameters.
+    """
+    shifts = calibration.get("extra_shifts")
+    if shifts is None:
+        raise ValueError(
+            "These response files have an extra flux error, but the calibration has "
+            "no extra_shifts: chi2 would ignore that error"
+        )
+    shifts = np.asarray(shifts, dtype=float)
+    if shifts.shape != shape or not np.all(np.isfinite(shifts)):
+        raise ValueError(f"extra_shifts must be finite and have the shape {shape}")
+    if not np.allclose(covariance[is_extra], np.eye(len(is_extra))[is_extra]):
+        raise ValueError("Extra parameters must be independent and have unit variance")
+    return shifts
+
+
 def validate_calibration_parameters(calibration, names, required=False):
     """Bind a calibration to the parameter set by name, number and position.
 
