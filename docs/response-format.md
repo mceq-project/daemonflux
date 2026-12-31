@@ -172,7 +172,8 @@ from the gradients and `covariance` with their correlations.
 }
 ```
 
-- `group`, `units` as in [response-metadata.md](response-metadata.md).
+- `group`, `units` as in [response-metadata.md](response-metadata.md). The group
+  `extra` is described under [Extra flux error](#extra-flux-error).
 - `combination`: `additive` (default) or `factor`, see below.
 - `transform`: `linear` (default) or `log`, see below. `log` needs fractional units.
 - `energy_interpolation`: `linear` (default) or `cubic`, in log abscissa and
@@ -207,6 +208,29 @@ only evaluates the parameter as declared.
 Uncertainties are propagated linearly with the gradient dF/dθ at the current
 parameter values: σ² = gᵀ C g. For additive linear parameters this gradient
 does not depend on the values, as in the legacy files.
+
+## Extra flux error
+
+A library can have fewer parameters than the fit it comes from. The flux error
+that they leave out is then stored as further parameters of the group `extra`
+(additive, linear, in sigma), listed like any other parameter with their
+jacobian rows. They are independent of each other and of the other parameters.
+They are not parameters of the model for the user: they are missing from
+`parameter_names`, `gradient` and `covariance`, and cannot be shifted.
+
+- `error` includes them exactly: σ² = gᵀ C g + Σ x², with x the change of the
+  flux for 1σ of each extra parameter.
+- `chi2` and `covariance` use C + D instead of C. D is the entry
+  `extra_covariance` of the calibration, a covariance of the other parameters
+  that stands for the extra error. A fit that floats the parameters and adds
+  `chi2` therefore needs no further step. This is approximate, since a shift of
+  the parameters cannot reproduce every extra variation of the flux.
+- For the exact covariance of flux values, use `gradient` with
+  `covariance_without_extra`, plus xᵀ x with x from `extra_gradient`.
+
+The calibration lists the extra parameters with value 0, unit variance and no
+correlations. Loading fails if it has no `extra_covariance`, so the extra error
+cannot be lost by accident.
 
 ## Calibrations and bundles
 

@@ -90,7 +90,9 @@ See [Sky maps](docs/response-format.md#sky-maps).
 
 ## Using parameter correlations represented by the covariance matrix
 
-The parameters of the model are correlated. These correlations are drdetermined from the data we have used for the fit. The errors are already computed taking the covariance matrix into account when using the `error` method. If daemonflux is used in a fit with free floating parameters, one can include these correlations by adding the chi2 as additional penalty term. The chi2 for the current combination of parameters can be obtained by calling `flux.chi2({dictionary of modified parameters})`.
+The parameters of the model are correlated. These correlations are drdetermined from the data we have used for the fit. The errors are already computed taking the covariance matrix into account when using the `error` method. If daemonflux is used in a fit with free floating parameters, one can include these correlations by adding the chi2 as additional penalty term. The chi2 for the current combination of parameters can be obtained by calling `flux.chi2({dictionary of modified parameters})`. Parameters are given in units of their errors, so 1 is a shift by one sigma of that parameter. Because of the correlations, the chi2 of such a shift is in general not 1.
+
+Some libraries have fewer parameters than the fit behind them, and an extra flux error for the part that the parameters do not carry. `error` and `chi2` include it. See [docs/response-format.md](docs/response-format.md#extra-flux-error).
 
 ## LICENSE
 

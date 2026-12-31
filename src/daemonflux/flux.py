@@ -8,6 +8,7 @@ from .metadata import (
     validate_metadata,
     validate_covariance,
     validate_calibration_parameters,
+    validate_extra_error,
 )
 
 # # Anatoli's installation requires me to add this
@@ -51,7 +52,15 @@ class Parameters:
     values : np.ndarray, shape (n_params,)
         Array of parameter values.
     cov : np.ndarray, shape (n_params, n_params)
-        Covariance matrix of parameters.
+        Covariance matrix of parameters. If the library has an extra flux error,
+        this covariance includes it.
+    groups : dict, optional
+        Group of each parameter.
+    error_cov : np.ndarray, optional
+        Covariance without the extra flux error, for libraries that have one. The
+        flux error adds that part exactly. Default: ``cov``.
+    extra_names : list of str, optional
+        Parameters of the response files that carry the extra flux error.
     """
 
     def __init__(
@@ -60,6 +69,8 @@ class Parameters:
         values: np.ndarray,
         cov: np.ndarray,
         groups=None,
+        error_cov=None,
+        extra_names=(),
     ):
         self.known_parameters = known_parameters
         self.groups = (
@@ -71,6 +82,13 @@ class Parameters:
         self.values = values
         self._unmodified_values = np.copy(values)
         self.cov = cov
+        self._error_cov = error_cov
+        self.extra_names = list(extra_names)
+
+    @property
+    def error_cov(self) -> np.ndarray:
+        """Covariance for the error of the flux, without the extra flux error."""
+        return self.cov if self._error_cov is None else self._error_cov
 
     @property
     def invcov(self) -> np.ndarray:
@@ -397,6 +415,10 @@ class Flux:
 
         if cal_file is None:
             print("No calibration used.")
+            if groups is not None and "extra" in groups.values():
+                if cov is not None:
+                    raise ValueError("An extra flux error needs a calibration")
+                known_parameters = [p for p in known_parameters if groups[p] != "extra"]
             keep = [known_pars.index(p) for p in known_parameters]
             if cov is not None:
                 cov = np.asarray(cov)[np.ix_(keep, keep)]
@@ -490,6 +512,8 @@ class Flux:
             params = Parameters(
                 known_parameters, np.asarray(param_values), cov, groups=groups
             )
+            if groups is not None and "extra" in groups.values():
+                params = self._split_extra_error(params, calibration_d, known_pars)
 
         if self._uncorrelated_hadr_errors:
             if params.cov is None:
@@ -512,7 +536,53 @@ class Flux:
                 else np.diag(params.cov)[indices]
             )
             params.cov[np.ix_(indices, indices)] = np.diag(diagonal)
+            if params.extra_names:
+                error_cov = params.error_cov
+                error_cov[np.ix_(indices, indices)] = np.diag(np.diag(error_cov)[indices])
         return params
+
+    @staticmethod
+    def _split_extra_error(params, calibration, known_pars):
+        """Hide the extra parameters and add their effect to the covariance.
+
+        Parameters
+        ----------
+        params : Parameters
+            All parameters of the response files that are not excluded.
+        calibration : dict
+            Content of the calibration file, with ``extra_covariance``.
+        known_pars : list of str
+            Parameters of the response files, the order of ``extra_covariance``.
+
+        Returns
+        -------
+        Parameters
+            The parameters that are not extra. ``cov`` includes the extra error.
+        """
+        names = np.array(params.known_parameters)
+        is_extra = np.array([params.groups[n] == "extra" for n in names])
+        extra_cov = calibration.get("extra_covariance")
+        if extra_cov is not None:
+            # Rows of the parameters that are not in ``exclude``
+            order = [n for n in known_pars if params.groups[n] != "extra"]
+            keep = [order.index(n) for n in names[~is_extra]]
+            if np.shape(extra_cov) != (len(order),) * 2:
+                raise ValueError("extra_covariance has an invalid shape")
+            extra_cov = np.asarray(extra_cov, dtype=float)[np.ix_(keep, keep)]
+        extra_cov = validate_extra_error(
+            dict(calibration, extra_covariance=extra_cov), params.cov, is_extra
+        )
+        if np.any(params.values[is_extra] != 0):
+            raise ValueError("Extra parameters must have the value 0")
+        error_cov = params.cov[np.ix_(~is_extra, ~is_extra)]
+        return Parameters(
+            names[~is_extra].tolist(),
+            params.values[~is_extra],
+            error_cov + extra_cov,
+            groups=params.groups,
+            error_cov=error_cov,
+            extra_names=names[is_extra].tolist(),
+        )
 
     @property
     def underground_labels(self):
@@ -805,12 +875,17 @@ class Flux:
 
     def chi2(self, params={}, exp=""):
         """
-        Returns the chi-square value of the parameters.
+        Chi-square of parameter shifts, with the correlations of the parameters.
+
+        Some libraries have an extra flux error: the part of the error that their
+        parameters do not carry. The covariance used here includes it, as well as
+        a shift of the parameters can, so it needs no further step in a fit.
+        ``error`` includes it exactly.
 
         Parameters
         ----------
         params: dict
-            Dictionary of modified parameters
+            Parameter shifts in units of their errors (1 = one sigma)
 
         Returns
         -------
@@ -940,6 +1015,8 @@ class _FluxEntry(Flux):
                 new_values.append(pars.values[ik])
                 keep_cov.append(ik)
 
+            if pars._error_cov is not None:
+                pars._error_cov = pars._error_cov[np.ix_(keep_cov, keep_cov)]
             if pars.cov is not None:
                 pars.cov = np.take(np.take(pars.cov, keep_cov, axis=0), keep_cov, axis=1)
             pars.values = np.asarray(new_values)
@@ -1311,8 +1388,15 @@ class _FluxEntry(Flux):
     @property
     def covariance(self) -> np.ndarray:
         """Covariance of the parameters (calibration posterior or prior), with rows
-        in ``parameter_names`` order; the rows of ``gradient``. None without one."""
+        in ``parameter_names`` order; the rows of ``gradient``. None without one.
+        It is the covariance of ``chi2`` and includes the extra flux error, if any."""
         return None if self._params.cov is None else self._params.cov.copy()
+
+    @property
+    def covariance_without_extra(self) -> np.ndarray:
+        """Covariance of the parameters without the extra flux error. With
+        ``extra_gradient`` it gives the exact covariance of the flux."""
+        return None if self._params.cov is None else self._params.error_cov.copy()
 
     @property
     def parameter_names(self) -> List[str]:
@@ -1436,8 +1520,10 @@ class _ResponseEntry(_FluxEntry):
             _, grad = self._evaluate(energy, zenith_deg, quantity, gradient=True)
             rows = [self._index[p] for p in self._params.known_parameters]
             g = grad[rows]
-            error = np.sqrt(np.einsum("pe,pq,qe->e", g, self._params.cov, g))
-        return error.squeeze()
+            variance = np.einsum("pe,pq,qe->e", g, self._params.error_cov, g)
+            extra = grad[[self._index[p] for p in self._params.extra_names]]
+            variance = variance + np.sum(extra**2, axis=0)
+        return np.sqrt(variance).squeeze()
 
     def gradient(self, energy, zenith_deg, quantity):
         """d quantity / d parameter at the current values, one row per parameter.
@@ -1449,3 +1535,14 @@ class _ResponseEntry(_FluxEntry):
         self._check_input(energy, quantity)
         _, grad = self._evaluate(energy, angle, quantity, gradient=True)
         return grad[[self._index[p] for p in self._params.known_parameters]]
+
+    def extra_gradient(self, energy, zenith_deg, quantity):
+        """Change of ``quantity`` for 1 sigma of each parameter of the extra error.
+
+        Shape (n_extra, n_E). ``zenith_deg`` must be a tabulated angle. See
+        ``Flux.chi2`` for the extra error.
+        """
+        angle = zenith_deg if isinstance(zenith_deg, str) else format_angle(zenith_deg)
+        self._check_input(energy, quantity)
+        _, grad = self._evaluate(energy, angle, quantity, gradient=True)
+        return grad[[self._index[p] for p in self._params.extra_names]]

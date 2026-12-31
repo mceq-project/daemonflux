@@ -472,3 +472,91 @@ def test_helicity_and_underground_derived(tmp_path):
     )
     with pytest.raises(KeyError, match="quantity must be one of"):
         flux.underground("stopping-ug-superk", "numuflux")
+
+
+def _extra_library(tmp_path, extra_covariance="default", **kw):
+    """Library with two extra parameters, and its calibration."""
+    rng = np.random.default_rng(5)
+    extra = [
+        {"name": f"extra_{i}", "group": "extra", "units": "sigma"} for i in (1, 2)
+    ]
+    profiles = _profiles()
+    for species in profiles["site"].values():
+        for table in species.values():
+            table["jacobian"] = np.vstack(
+                [table["jacobian"], 0.05 * rng.normal(size=(2, len(table["x"])))]
+            )
+            if table.get("curvature") is not None:
+                table["curvature"] = np.vstack(
+                    [table["curvature"], np.zeros((2, len(table["x"])))]
+                )
+    params = PARAMS + extra
+    path = tmp_path / "extra.h5"
+    write_response_file(path, {"parameters": params}, profiles)
+    n = len(PARAMS)
+    root = 0.1 * rng.normal(size=(n, n))
+    cov = np.eye(n + 2)
+    cov[:n, :n] = root @ root.T + 0.01 * np.eye(n)
+    add = 0.02 * np.eye(n) + 0.01
+    names = [p["name"] for p in params]
+    calibration = {
+        "cov_params": names,
+        "cov_matrix": kw.get("cov", cov),
+        "params": {k: {"value": 0.0, "number": i} for i, k in enumerate(names)},
+    }
+    if isinstance(extra_covariance, str):
+        calibration["extra_covariance"] = add
+    elif extra_covariance is not None:
+        calibration["extra_covariance"] = extra_covariance
+    cal = tmp_path / "extra_cal.pkl"
+    with open(cal, "wb") as f:
+        pickle.dump(calibration, f)
+    return path, cal, cov[:n, :n], add
+
+
+def test_extra_error_in_error_and_chi2(tmp_path):
+    path, cal, cov, add = _extra_library(tmp_path)
+    flux = Flux(spl_file=path, cal_file=cal)
+    entry = flux["site"]
+    names = [p["name"] for p in PARAMS]
+    assert entry.parameter_names == names
+    np.testing.assert_allclose(entry.covariance, cov + add)
+    np.testing.assert_allclose(entry.covariance_without_extra, cov)
+
+    shift = {names[0]: 1.0, names[1]: -0.5}
+    sigma = np.sqrt(np.diag(cov + add))
+    vector = np.zeros(len(names))
+    vector[:2] = sigma[:2] * [1.0, -0.5]
+    expected = vector @ np.linalg.inv(cov + add) @ vector
+    np.testing.assert_allclose(flux.chi2(shift, exp="site"), expected)
+
+    angle = entry.zenith_angles[0]
+    energy = np.array([3.0, 10.0])
+    for quantity in ("numu", "numuflux", "numuratio"):
+        g = entry.gradient(energy, angle, quantity)
+        x = entry.extra_gradient(energy, angle, quantity)
+        assert g.shape[0] == len(names) and x.shape[0] == 2
+        total = np.sqrt(np.einsum("pe,pq,qe->e", g, cov, g) + np.sum(x**2, axis=0))
+        np.testing.assert_allclose(entry.error(energy, angle, quantity), total)
+    with pytest.raises(KeyError):
+        entry.flux(energy, angle, "numu", {"extra_1": 1.0})
+    # Excluding a parameter keeps the matching rows of both covariances
+    short = Flux(spl_file=path, cal_file=cal, exclude=[names[0]])["site"]
+    np.testing.assert_allclose(short.covariance, (cov + add)[1:, 1:])
+
+
+def test_extra_error_needs_its_covariance(tmp_path):
+    path, cal, _, _ = _extra_library(tmp_path, extra_covariance=None)
+    with pytest.raises(ValueError, match="extra_covariance"):
+        Flux(spl_file=path, cal_file=cal)
+    path, cal, _, _ = _extra_library(tmp_path, extra_covariance=np.eye(2))
+    with pytest.raises(ValueError, match="shape"):
+        Flux(spl_file=path, cal_file=cal)
+    wrong = np.eye(len(PARAMS) + 2)
+    wrong[-1, 0] = wrong[0, -1] = 0.1
+    path, cal, _, _ = _extra_library(tmp_path, cov=wrong)
+    with pytest.raises(ValueError, match="independent"):
+        Flux(spl_file=path, cal_file=cal)
+    # Without a calibration the extra parameters stay hidden
+    entry = Flux(spl_file=path, use_calibration=False)["site"]
+    assert entry.parameter_names == [p["name"] for p in PARAMS]
